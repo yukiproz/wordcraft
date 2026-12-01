@@ -1,34 +1,67 @@
 name: Build WordCraft CLI (Linux)
 
-# Builds the `wordcraft-cli` binary for Linux x86_64 and uploads it as a
-# workflow artifact. This is the fork's production pipeline for the CLI;
-# upstream's own release.yml builds the full GUI app bundles instead.
+# Produces the `wordcraft-cli` binary for Linux x86_64 from a chosen ref
+# (a release tag by default) and publishes it as a GitHub Release on this
+# fork. Upstream ships no standalone Linux CLI tarball, so this fork builds
+# its own, following the PdfCraft CLI pattern (stripped binary + doc set).
+#
+# Deliberate builds only: dispatch by hand, or push a version tag whose
+# tree contains this workflow. There is no push-to-main trigger, so syncing
+# the fork with upstream never fires a build.
 
 on:
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref to build (release tag, branch, or SHA)"
+        required: true
+        default: "v0.19.1"
+        type: string
   push:
-    branches: [main]
-    paths:
-      - "apps/wordcraft-cli/**"
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "craft-i18n.rev"
-      - ".github/workflows/build-cli-linux.yml"
+    tags:
+      - "v*"
 
 permissions:
-  contents: read
+  contents: write # publish the GitHub Release
 
 concurrency:
-  group: build-cli-linux-${{ github.ref }}
+  group: build-cli-linux-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Strip via the release profile instead of a manual strip step; the
+  # workspace profile already sets thin LTO, so nothing else is overridden.
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  CRAFT_I18N_REQUIRED: "1"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Check out WordCraft
-        uses: actions/checkout@v4
+      - name: Check out WordCraft at the requested ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref_name }}
+
+      - name: Resolve version and release tag
+        id: meta
+        run: |
+          ref="${{ inputs.ref || github.ref_name }}"
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
+          if [[ "$ref" == v* ]]; then
+            tag="$ref"
+            prerelease="false"
+          else
+            tag="cli-${ref//\//-}-$(git rev-parse --short HEAD)"
+            prerelease="true"
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "Building wordcraft-cli $version from ref $ref (release tag: $tag)"
 
       - name: Read the pinned craft-i18n revision
         id: i18n
@@ -38,7 +71,7 @@ jobs:
       # hyphenation) from CRAFT_I18N_DIR at the commit pinned in
       # craft-i18n.rev; a build without it falls back to a reduced word list.
       - name: Check out craft-i18n (language data, as in official releases)
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: storytold/craft-i18n
           ref: ${{ steps.i18n.outputs.rev }}
@@ -53,45 +86,53 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache the Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: wordcraft-cli-ubuntu24
 
       - name: Build wordcraft-cli (release)
         env:
           CRAFT_I18N_DIR: ${{ github.workspace }}/craft-i18n
-          CRAFT_I18N_REQUIRED: "1"
         run: cargo build --release --locked -p wordcraft-cli
 
-      # PdfCraft pattern for a light CLI binary: strip the staged binary
-      # before packaging (measured on v0.18.1: 76 MB -> 61 MB), then smoke
-      # test the stripped binary that actually ships.
-      - name: Strip the binary (PdfCraft pattern)
-        run: strip target/release/wordcraft-cli
-
-      - name: Smoke test the stripped binary
+      - name: Audit linkage and smoke test the binary
         run: |
-          ./target/release/wordcraft-cli --version
-          ./target/release/wordcraft-cli --help > /dev/null
-          file ./target/release/wordcraft-cli
+          bin=target/release/wordcraft-cli
+          file "$bin"
+          ls -lh "$bin"
+          echo "--- dynamic dependencies (ldd) ---"
+          ldd "$bin"
+          "$bin" --version | tee /tmp/version.txt
+          grep -q "${{ steps.meta.outputs.version }}" /tmp/version.txt
+          "$bin" --help > /dev/null
 
       - name: Package the binary
         id: package
         run: |
-          version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
+          version="${{ steps.meta.outputs.version }}"
           stage="wordcraft-cli-linux-x86_64"
           mkdir -p "dist/$stage"
           cp target/release/wordcraft-cli "dist/$stage/"
           cp README.md LICENSE-APACHE LICENSE-MIT NOTICE ATTRIBUTION.md "dist/$stage/"
           tar -C dist -czf "wordcraft-cli-${version}-linux-x86_64.tar.gz" "$stage"
           sha256sum "wordcraft-cli-${version}-linux-x86_64.tar.gz" > "wordcraft-cli-${version}-linux-x86_64.tar.gz.sha256"
+          sha256sum -c "wordcraft-cli-${version}-linux-x86_64.tar.gz.sha256"
           ls -lh "wordcraft-cli-${version}-linux-x86_64.tar.gz"
           echo "tarball=wordcraft-cli-${version}-linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
 
-      - name: Upload the Linux CLI artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: wordcraft-cli-linux-x86_64
-          path: |
-            ${{ steps.package.outputs.tarball }}
-            ${{ steps.package.outputs.tarball }}.sha256
-          retention-days: 90
-          if-no-files-found: error
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ steps.meta.outputs.tag }}"
+          tarball="${{ steps.package.outputs.tarball }}"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" "$tarball" "$tarball.sha256" --clobber
+          else
+            notes="wordcraft-cli ${{ steps.meta.outputs.version }} for Linux x86_64, built on ubuntu-24.04 (glibc 2.39) from ref ${{ steps.meta.outputs.ref }} with craft-i18n ${{ steps.i18n.outputs.rev }} embedded. Runtime libraries: libfontconfig1 and libfreetype6 (present on a standard Ubuntu desktop install)."
+            if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+              gh release create "$tag" "$tarball" "$tarball.sha256" --title "wordcraft-cli ${{ steps.meta.outputs.version }} (Linux x86_64)" --notes "$notes" --prerelease
+            else
+              gh release create "$tag" "$tarball" "$tarball.sha256" --title "wordcraft-cli ${{ steps.meta.outputs.version }} (Linux x86_64)" --notes "$notes"
+            fi
+          fi
